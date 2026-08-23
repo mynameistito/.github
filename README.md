@@ -25,4 +25,4 @@ Example:
     deployment-sha: ${{ env.DEPLOYMENT_SHA }}
 ```
 
-Pin the action to a release tag when one is available. `main` is suitable for projects that intentionally track the latest shared behavior.
+Pin the action to a full commit SHA. Include the corresponding release in a comment, for example `@<sha> # v1.0.0`, and update that SHA when a new release is published.
