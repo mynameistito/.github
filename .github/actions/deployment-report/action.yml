@@ -35,6 +35,7 @@ outputs:
   deployment-id:
     description: Created GitHub deployment ID
     value: ${{ steps.report.outputs.deployment-id }}
+runs:
   using: composite
   steps:
     - id: report
