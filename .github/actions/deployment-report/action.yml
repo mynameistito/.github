@@ -1,0 +1,133 @@
+name: Deployment report
+description: Create, complete, comment, or clean up a GitHub deployment
+inputs:
+  mode:
+    description: One of create, complete, comment, or cleanup
+    required: true
+  stage:
+    description: GitHub deployment environment, such as prod or pr-42
+    required: true
+  worker-name:
+    description: Cloudflare Worker name for log links
+    required: true
+  deployment-sha:
+    description: Commit SHA being deployed
+    required: true
+  deployment-id:
+    description: Existing GitHub deployment ID for complete
+    required: false
+  deployment-url:
+    description: Public Worker URL
+    required: false
+  logs-url:
+    description: Cloudflare logs URL
+    required: false
+  deploy-outcome:
+    description: Deployment step outcome, normally success or failure
+    required: false
+  pull-request-number:
+    description: Pull request number for preview comments
+    required: false
+  cloudflare-account-id:
+    description: Cloudflare account ID used to build a fallback logs URL
+    required: false
+outputs:
+  deployment-id:
+    description: Created GitHub deployment ID
+    value: ${{ steps.report.outputs.deployment-id }}
+  using: composite
+  steps:
+    - id: report
+      uses: actions/github-script@v8
+      env:
+        MODE: ${{ inputs.mode }}
+        STAGE: ${{ inputs.stage }}
+        WORKER_NAME: ${{ inputs.worker-name }}
+        DEPLOYMENT_SHA: ${{ inputs.deployment-sha }}
+        DEPLOYMENT_ID: ${{ inputs.deployment-id }}
+        DEPLOYMENT_URL: ${{ inputs.deployment-url }}
+        LOGS_URL: ${{ inputs.logs-url }}
+        DEPLOY_OUTCOME: ${{ inputs.deploy-outcome }}
+        PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      with:
+        script: |
+          const env = process.env;
+          const owner = context.repo.owner;
+          const repo = context.repo.repo;
+          const stage = env.STAGE;
+          const marker = `<!-- deployment-report: ${stage} -->`;
+          const workerName = env.WORKER_NAME;
+          const logs = env.LOGS_URL || (env.CLOUDFLARE_ACCOUNT_ID
+            ? `https://dash.cloudflare.com/?to=/${env.CLOUDFLARE_ACCOUNT_ID}/workers/services/view/${workerName}/production/logs`
+            : `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`);
+          const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+          const api = { owner, repo };
+
+          if (env.MODE === "create") {
+            const deployment = await github.rest.repos.createDeployment({
+              ...api,
+              ref: env.DEPLOYMENT_SHA,
+              environment: stage,
+              description: `Alchemy ${stage} deployment`,
+              transient_environment: stage !== "prod",
+              production_environment: stage === "prod",
+              auto_merge: false,
+              required_contexts: [],
+            });
+            await github.rest.repos.createDeploymentStatus({
+              ...api,
+              deployment_id: deployment.data.id,
+              state: "in_progress",
+              description: "Deploying the Alchemy stack",
+              log_url: runUrl,
+            });
+            core.setOutput("deployment-id", deployment.data.id.toString());
+          } else if (env.MODE === "complete") {
+            const success = env.DEPLOY_OUTCOME === "success";
+            await github.rest.repos.createDeploymentStatus({
+              ...api,
+              deployment_id: Number(env.DEPLOYMENT_ID),
+              state: success ? "success" : "failure",
+              description: success ? "Deployment is live" : "Deployment failed",
+              environment_url: env.DEPLOYMENT_URL || undefined,
+              log_url: logs,
+            });
+          } else if (env.MODE === "comment") {
+            if (!env.PULL_REQUEST_NUMBER) throw new Error("pull-request-number is required for comments");
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...api,
+              issue_number: Number(env.PULL_REQUEST_NUMBER),
+              per_page: 100,
+            });
+            const existing = comments.find((comment) => comment.body?.includes(marker));
+            const success = env.DEPLOY_OUTCOME === "success";
+            const name = stage === "prod" ? workerName : `${workerName}-${stage}`;
+            const displayName = success && env.DEPLOYMENT_URL ? `[${name}](${env.DEPLOYMENT_URL})` : name;
+            const body = [
+              marker,
+              `## Deploying with &nbsp;<a href="https://alchemy.run/"><img alt="Alchemy" src="https://raw.githubusercontent.com/mynameistito/.github/main/assets/alchemy.svg" width="16" height="16"></a> &nbsp;Alchemy`,
+              "",
+              "The latest updates on your project.",
+              "",
+              "| Status | Name | Latest Commit | Updated (UTC) |",
+              "| - | - | - | - |",
+              `| ${success ? "Deployment successful!" : "Deployment failed"} <br>[View logs](${logs}) | ${displayName} | [${env.DEPLOYMENT_SHA.slice(0, 8)}](${context.serverUrl}/${owner}/${repo}/commit/${env.DEPLOYMENT_SHA}) | ${new Date().toISOString()} |`,
+              "",
+              `**GitHub Actions run:** [View deployment diagnostics](${runUrl})`,
+            ].join("\n");
+            if (existing) {
+              await github.rest.issues.updateComment({ ...api, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...api, issue_number: Number(env.PULL_REQUEST_NUMBER), body });
+            }
+          } else if (env.MODE === "cleanup") {
+            if (!/^pr-[1-9]\d*$/u.test(stage)) throw new Error(`Refusing to clean up non-preview stage: ${stage}`);
+            const deployments = await github.paginate(github.rest.repos.listDeployments, { ...api, environment: stage, per_page: 100 });
+            for (const deployment of deployments) {
+              await github.rest.repos.createDeploymentStatus({ ...api, deployment_id: deployment.id, state: "inactive", description: "Pull request closed" });
+              await github.rest.repos.deleteDeployment({ ...api, deployment_id: deployment.id });
+            }
+          } else {
+            throw new Error(`Unknown deployment report mode: ${env.MODE}`);
+          }
